@@ -2,6 +2,9 @@
 CXX=									g++
 ARCH?=								native
 CXXFLAGS=							-g -Wall -Wno-unused-function -std=c++17 -O3 -march=$(ARCH) -pthread
+# Extra flags of the compilation of FMSI 2, e.g. FMSI2_FLAGS=-DFMSI2_NO_AVX2 (the word-wise rank on x86-64; see
+# rank2.h). Not CPPFLAGS, which some environments (conda) set for every build.
+FMSI2_FLAGS?=
 CC?=									cc
 CFLAGS=								-g -O2
 PROG=									../fmsi2
@@ -29,13 +32,13 @@ sdsl-lite/build/Makefile:
 
 $(PROG): $(wildcard *.cpp *.c *.h) $(LIBSAIS) ./include/sdsl/suffix_arrays.hpp version.h $(OPENMP_SETTING)
 	./create-version.sh
-	$(CXX) $(INCLUDES) $(CXXFLAGS) QSufSort.c main.cpp $(LIBSAIS) -o $@ $(LIBS) $(OPENMP_LIBS)
+	$(CXX) $(INCLUDES) $(CXXFLAGS) $(FMSI2_FLAGS) QSufSort.c main.cpp $(LIBSAIS) -o $@ $(LIBS) $(OPENMP_LIBS)
 
 # The example of the C++ API (fmsi_api.h).
 example: ../fmsi2-example
 
 ../fmsi2-example: example.cpp $(wildcard *.h) $(LIBSAIS) ./include/sdsl/suffix_arrays.hpp $(OPENMP_SETTING)
-	$(CXX) $(INCLUDES) $(CXXFLAGS) QSufSort.c example.cpp $(LIBSAIS) -o $@ $(LIBS) $(OPENMP_LIBS)
+	$(CXX) $(INCLUDES) $(CXXFLAGS) $(FMSI2_FLAGS) QSufSort.c example.cpp $(LIBSAIS) -o $@ $(LIBS) $(OPENMP_LIBS)
 
 libsais/%.o: libsais/%.c libsais/libsais.h libsais/libsais64.h openmp.mk $(OPENMP_SETTING)
 	$(CC) $(CFLAGS) $(OPENMP_CFLAGS) -c $< -o $@
