@@ -253,7 +253,9 @@ struct select_state {
 /// symbols before the middle (16 bits each, relative to the superblock). A rank counts from the middle
 /// to the position, so it scans at most half of the block, and touches only the cache lines between the
 /// position and the counts: one line of a 64-byte block, 1.5 lines of a 128-byte block on average and 2
-/// of a 256-byte one.
+/// of a 256-byte one. These are the lines that prefetch() fetches; the word-wise rank of x86-64 reads
+/// the half of a 256-byte block (two lines of 64 bytes) without touching its outer line where the position
+/// is not in it.
 ///
 /// Layout: BYTES / 2 - 8 bytes of symbols (the left half), 8 bytes of counts, BYTES / 2 bytes of symbols
 /// (the right half). Symbol t of the block is in byte t / 4 (left half) or 8 + t / 4 (right half), at
@@ -307,6 +309,24 @@ class quad_rank {
         return x & (x >> 1) & 0x55;
     }
 
+    /// Where the word-wise rank of x86-64 reads the bytes [0, 64) and [64, 128) of the half of r in a
+    /// 256-byte block (two lines of 64 bytes; smaller blocks have a half of at most one line, read in place). The
+    /// line next to the middle (the second of the left half, which holds the counts, and the first of the right
+    /// one) is always needed. The outer line is needed only if r lies in it; otherwise its bytes, all outside the
+    /// range the rank counts, are read from the inner line instead, which is in the cache, so that the rank reads
+    /// only the lines prefetch() fetched. Without a branch: the position is unpredictable.
+    static FMSI2_INLINE void half_lines(const block_t &block, size_t r, bool right, const uint8_t *&low,
+                                        const uint8_t *&high) {
+        const uint8_t *half = block.bytes + (right ? BYTES / 2 : 0);
+        low = half;
+        high = half; // not read: a smaller half has at most 64 bytes
+        if constexpr (BYTES == 256) {
+            const size_t line = byte_of(r) / 64;
+            low = half + 64 * (size_t)(!right & (line == 1));
+            high = half + 64 - 64 * (size_t)(right & (line == 2));
+        }
+    }
+
     /// Number of occurrences of c among the first r symbols of the block, relative to its middle
     /// (negative in the left half). Branch-free on purpose: the position in the block is unpredictable.
     static FMSI2_INLINE int64_t count_from_middle(const block_t &block, size_t r, uint8_t c) {
@@ -316,7 +336,8 @@ class quad_rank {
         // of the symbols between the position and the middle. In the left half these are the symbols from r to
         // the counts (the last word of the half, which is left out); in the right half those before r. No branch
         // depends on the position.
-        const uint8_t *half = block.bytes + (right ? BYTES / 2 : 0);
+        const uint8_t *low, *high;
+        half_lines(block, r, right, low, high);
         const uint64_t pairs = 0x5555555555555555ULL, pattern = pairs * (uint64_t)(c ^ 3);
         // Number of bits of the half before the position.
         const int64_t bit = (int64_t)(2 * (right ? r - LEFT_SYMBOLS : r));
@@ -324,7 +345,7 @@ class quad_rank {
         int64_t sum = 0;
         for (size_t w = 0; w < BYTES / 16; ++w) {
             uint64_t word;
-            memcpy(&word, half + 8 * w, 8);
+            memcpy(&word, w < 8 ? low + 8 * w : high + 8 * (w - 8), 8);
             const uint64_t x = word ^ pattern;
             const uint64_t before = low_bits_branchless(bit - (int64_t)(64 * w));
             // The counts are in the last word of the left half.
