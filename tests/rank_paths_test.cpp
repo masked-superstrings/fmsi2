@@ -1,8 +1,9 @@
 // The rank of quad_rank (src/rank2.h) in the version this compilation selects, against counting: every position
 // and symbol of random sequences of 2-bit symbols, of sequences of one symbol (the largest sums of a block) and of
 // long runs, for blocks of 64, 128 and 256 bytes; also rank_symbol, rank_pair_near and the symbols themselves.
-// The Makefile (rank-paths-test) compiles it once per version that the machine runs: the vector or word-wise
-// versions are otherwise not tested where the tests are compiled without -march (x86-64 by default).
+// The Makefile (rank-paths-test) compiles it once per version that the machine runs and per size of a cache line
+// (FMSI2_CACHE_LINE): the vector or word-wise versions are otherwise not tested where the tests are compiled
+// without -march (x86-64 by default), nor is the reading of 256-byte blocks for lines of the other size.
 
 #include "../src/rank2.h"
 

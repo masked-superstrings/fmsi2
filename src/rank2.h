@@ -48,6 +48,17 @@
 #define FMSI2_NEON_MASK 1
 #endif
 
+// The bytes of a cache line of the target: 128 on Apple Silicon, 64 elsewhere (x86-64 and most other ARM
+// processors); -DFMSI2_CACHE_LINE=64 or 128 sets it. With lines of 64 bytes, the vector and word-wise ranks of
+// 256-byte blocks read only the lines that prefetch() fetches (quad_rank::half_lines).
+#ifndef FMSI2_CACHE_LINE
+#if defined(__APPLE__) && defined(__aarch64__)
+#define FMSI2_CACHE_LINE 128
+#else
+#define FMSI2_CACHE_LINE 64
+#endif
+#endif
+
 /// Forces the inlining of what the search loops call at every step: otherwise the compiler may call the rank of
 /// a block out of line, at the cost of a call and of the constants of the loop.
 #define FMSI2_INLINE inline __attribute__((always_inline))
@@ -59,19 +70,28 @@
 
 namespace fmsi2 {
 
-/// The versions of the rank of a block and of the decoding of the packed mask that are compiled (see above).
+static_assert(FMSI2_CACHE_LINE == 64 || FMSI2_CACHE_LINE == 128, "FMSI2_CACHE_LINE must be 64 or 128");
+
+/// The versions of the rank of a block and of the decoding of the packed mask that are compiled (see above), and
+/// the cache lines that the vector and word-wise ranks assume.
 inline const char *rank_code_paths() {
+#define FMSI2_STRING_OF(x) #x
+#define FMSI2_STRING(x) FMSI2_STRING_OF(x)
+#define FMSI2_LINES ", cache lines of " FMSI2_STRING(FMSI2_CACHE_LINE) " bytes"
 #if defined(FMSI2_AVX2)
-    return "rank avx2, mask sse";
+    return "rank avx2, mask sse" FMSI2_LINES;
 #elif defined(FMSI2_WORDS) && defined(FMSI2_SSE)
-    return "rank words, mask sse";
+    return "rank words, mask sse" FMSI2_LINES;
 #elif defined(FMSI2_WORDS) && defined(FMSI2_NEON_MASK)
-    return "rank words, mask neon";
+    return "rank words, mask neon" FMSI2_LINES;
 #elif defined(FMSI2_NEON)
-    return "rank neon, mask neon";
+    return "rank neon, mask neon" FMSI2_LINES;
 #else
     return "rank scalar, mask scalar";
 #endif
+#undef FMSI2_LINES
+#undef FMSI2_STRING
+#undef FMSI2_STRING_OF
 }
 
 /// A zero-initialized array aligned to 256 bytes (the largest block, and a multiple of a cache line). A large
@@ -276,9 +296,9 @@ struct select_state {
 /// symbols before the middle (16 bits each, relative to the superblock). A rank counts from the middle
 /// to the position, so it scans at most half of the block, and touches only the cache lines between the
 /// position and the counts: one line of a 64-byte block, 1.5 lines of a 128-byte block on average and 2
-/// of a 256-byte one. These are the lines that prefetch() fetches; the vector and word-wise ranks of x86-64
-/// read the half of a 256-byte block (two lines of 64 bytes) without touching its outer line where the
-/// position is not in it.
+/// of a 256-byte one (lines of 64 bytes). These are the lines that prefetch() fetches; the vector and word-wise
+/// ranks, which read the half of a block at once, read the outer of the two lines of 64 bytes of the half of a
+/// 256-byte block only where the position is in it (half_lines). With lines of 128 bytes, a half is one line.
 ///
 /// Layout: BYTES / 2 - 8 bytes of symbols (the left half), 8 bytes of counts, BYTES / 2 bytes of symbols
 /// (the right half). Symbol t of the block is in byte t / 4 (left half) or 8 + t / 4 (right half), at
@@ -332,18 +352,22 @@ class quad_rank {
         return x & (x >> 1) & 0x55;
     }
 
-    /// Where the vector and word-wise ranks of x86-64 read the bytes [0, 64) and [64, 128) of the half of r in a
-    /// 256-byte block (two lines of 64 bytes; smaller blocks have a half of at most one line, read in place). The
-    /// line next to the middle (the second of the left half, which holds the counts, and the first of the right
-    /// one) is always needed. The outer line is needed only if r lies in it; otherwise its bytes, all outside the
+    /// Where the vector and word-wise ranks read the bytes [0, 64) and [64, 128) of the half of r in a 256-byte
+    /// block (two lines of 64 bytes; smaller blocks have a half of at most one line, read in place). The line
+    /// next to the middle (the second of the left half, which holds the counts, and the first of the right one)
+    /// is always needed. The outer line is needed only if r lies in it; otherwise its bytes, all outside the
     /// range the rank counts, are read from the inner line instead, which is in the cache, so that the rank reads
-    /// only the lines prefetch() fetched. Without a branch: the position is unpredictable.
+    /// only the lines prefetch() fetched. Without a branch: the position is unpredictable. Where a cache line has
+    /// 128 bytes (FMSI2_CACHE_LINE; Apple Silicon), the half is one line, which prefetch() fetches, and is read as
+    /// it is: the choice would cost instructions and save no line.
     static FMSI2_INLINE void half_lines(const block_t &block, size_t r, bool right, const uint8_t *&low,
                                         const uint8_t *&high) {
         const uint8_t *half = block.bytes + (right ? BYTES / 2 : 0);
         low = half;
         high = half; // not read: a smaller half has at most 64 bytes
-        if constexpr (BYTES == 256) {
+        if constexpr (BYTES == 256 && FMSI2_CACHE_LINE >= 128) {
+            high = half + 64;
+        } else if constexpr (BYTES == 256) {
             const size_t line = byte_of(r) / 64;
             low = half + 64 * (size_t)(!right & (line == 1));
             high = half + 64 - 64 * (size_t)(right & (line == 2));
@@ -377,10 +401,10 @@ class quad_rank {
         }
         return right ? sum : -sum;
 #else
-        // The half is scanned as BYTES / 2 bytes starting at [base]; in the left half, these include the
-        // counts, which are never selected. The selected bytes are [first, first + selected) of them: from
-        // the byte with symbol r to the middle (left), or from the middle to the byte with symbol r (right).
-        const uint8_t *base = block.bytes + (right ? BYTES / 2 : 0);
+        // The half is scanned as BYTES / 2 bytes; in the left half, these include the counts, which are never
+        // selected. The selected bytes are [first, first + selected) of them: from the byte with symbol r to the
+        // middle (left), or from the middle to the byte with symbol r (right). The vector ranks read the half by
+        // the lines of half_lines(), the portable one only the selected bytes.
         const size_t first = right ? 0 : r / 4;
         const size_t selected = right ? (r - LEFT_SYMBOLS) / 4 : COUNTS_BYTE - r / 4;
         int64_t sum;
@@ -390,7 +414,6 @@ class quad_rank {
         // vector, at most 8 over the 4 vectors of a half), kept for the selected bytes, and summed up at the end.
         // The shifts by 16-bit lanes move bits across bytes only into bits that are masked off. The bounds of the
         // selected bytes are at most 127, so signed comparisons of bytes suffice.
-        (void)base;
         const uint8_t *low, *high;
         half_lines(block, r, right, low, high);
         const __m256i pattern = _mm256_set1_epi8((char)(0x55 * (c ^ 3))), nibble_ones = _mm256_set1_epi8(0x11);
@@ -412,17 +435,20 @@ class quad_rank {
         const __m128i total = _mm_add_epi64(_mm256_castsi256_si128(totals), _mm256_extracti128_si256(totals, 1));
         sum = _mm_cvtsi128_si64(total) + _mm_extract_epi64(total, 1);
 #elif defined(FMSI2_NEON)
+        const uint8_t *low, *high;
+        half_lines(block, r, right, low, high);
         const uint8x16_t pattern = vdupq_n_u8(0x55 * (c ^ 3)), pairs = vdupq_n_u8(0x55);
         const uint8x16_t first_byte = vdupq_n_u8(first), selected_bytes = vdupq_n_u8(selected);
         uint8x16_t sums = vdupq_n_u8(0);
         for (size_t v = 0; v < BYTES / 32; ++v) {
-            uint8x16_t x = veorq_u8(vld1q_u8(base + 16 * v), pattern);
+            uint8x16_t x = veorq_u8(vld1q_u8(v < 4 ? low + 16 * v : high + 16 * (v - 4)), pattern);
             uint8x16_t ones = vcntq_u8(vandq_u8(vandq_u8(x, vshrq_n_u8(x, 1)), pairs));
             uint8x16_t in_range = vcltq_u8(vsubq_u8(vld1q_u8(HALF.offsets + 16 * v), first_byte), selected_bytes);
             sums = vaddq_u8(sums, vandq_u8(ones, in_range));
         }
         sum = vaddlvq_u8(sums);
 #else
+        const uint8_t *base = block.bytes + (right ? BYTES / 2 : 0);
         sum = 0;
         for (size_t byte = first; byte < first + selected; ++byte) sum += __builtin_popcount(matches(base[byte], c));
 #endif

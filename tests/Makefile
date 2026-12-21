@@ -43,11 +43,14 @@ reference-test: ./reference_test.py
 	./reference_test.py --legacy
 
 # The rank of a block in every version this machine runs (rank_paths_test.cpp), each compiled for -march=$(ARCH):
-# the one it selects (NEON, AVX2 or words), the word-wise one and the portable one. A few seconds.
+# the one it selects (NEON, AVX2 or words), the word-wise one and the portable one, the first two for cache lines
+# of 64 and of 128 bytes (FMSI2_CACHE_LINE). Some seconds.
 rank-paths-test: rank_paths_test.cpp $(SRC)/rank2.h $(SRC)/parallel.h
-	for flags in "" -DFMSI2_NO_AVX2 -DFMSI2_WORDS -DFMSI2_SCALAR; do \
-		$(CXX) $(CXXFLAGS) -march=$(ARCH) $$flags rank_paths_test.cpp -pthread -o rank-paths-test && ./rank-paths-test || exit 1; \
-	done
+	for flags in "" -DFMSI2_NO_AVX2 -DFMSI2_WORDS -DFMSI2_SCALAR; do for line in 64 128; do \
+		if [ "$$flags" = -DFMSI2_SCALAR ] && [ $$line = 128 ]; then continue; fi; \
+		$(CXX) $(CXXFLAGS) -march=$(ARCH) $$flags -DFMSI2_CACHE_LINE=$$line rank_paths_test.cpp -pthread \
+			-o rank-paths-test && ./rank-paths-test || exit 1; \
+	done; done
 
 fmsi-test: $(filter-out rank_paths_test.cpp,$(wildcard *.cpp)) $(wildcard *.h *.hpp) gtest-all.o $(wildcard $(SRC)/*.cpp $(SRC)/*.h) $(SRC)/QSufSort.c $(LIBSAIS) $(OPENMP_SETTING)
 	$(CXX) $(CXXFLAGS) -I $(GTEST)/include $(INCLUDES) main.cpp $(SRC)/QSufSort.c $(LIBSAIS) gtest-all.o -pthread -o $@ $(LIBS) $(OPENMP_LIBS)
