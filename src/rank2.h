@@ -20,10 +20,12 @@
 #include <type_traits>
 #include <vector>
 
-// The rank of a block of 2-bit symbols and the decoding of a block of the packed mask come in three versions:
-// NEON (ARM), words and SSE (x86-64 with POPCNT and SSE4.1, i.e. x86-64-v2 and later; -march=native gives it),
-// and portable code. FMSI2_SCALAR selects the portable code everywhere (for testing); FMSI2_WORDS selects the
-// word-wise rank also on ARM (for testing it there).
+// The rank of a block of 2-bit symbols and the decoding of a block of the packed mask come in several versions:
+// NEON (ARM); on x86-64 with POPCNT and SSE4.1 (x86-64-v2 and later; -march=native gives it), the rank by AVX2
+// where the compiler targets it (x86-64-v3, e.g. Zen 2 and later, Haswell and later), else word by word, and the
+// decoding by SSE; and portable code. FMSI2_SCALAR selects the portable code everywhere (for testing);
+// FMSI2_NO_AVX2 the word-wise rank on x86-64; FMSI2_WORDS the word-wise rank also on ARM (for testing it there).
+// rank_code_paths() names the versions compiled.
 #if defined(__aarch64__) && !defined(FMSI2_SCALAR)
 #include <arm_neon.h>
 #define FMSI2_NEON 1
@@ -31,6 +33,9 @@
 #if defined(__x86_64__) && defined(__POPCNT__) && defined(__SSE4_1__) && !defined(FMSI2_SCALAR)
 #include <immintrin.h>
 #define FMSI2_SSE 1
+#if defined(__AVX2__) && !defined(FMSI2_NO_AVX2) && !defined(FMSI2_WORDS)
+#define FMSI2_AVX2 1
+#endif
 #ifndef FMSI2_WORDS
 #define FMSI2_WORDS 1
 #endif
@@ -50,6 +55,21 @@
 #endif
 
 namespace fmsi2 {
+
+/// The versions of the rank of a block and of the decoding of the packed mask that are compiled (see above).
+inline const char *rank_code_paths() {
+#if defined(FMSI2_AVX2)
+    return "rank avx2, mask sse";
+#elif defined(FMSI2_WORDS) && defined(FMSI2_SSE)
+    return "rank words, mask sse";
+#elif defined(FMSI2_WORDS) && defined(FMSI2_NEON_MASK)
+    return "rank words, mask neon";
+#elif defined(FMSI2_NEON)
+    return "rank neon, mask neon";
+#else
+    return "rank scalar, mask scalar";
+#endif
+}
 
 /// A zero-initialized array aligned to 256 bytes (the largest block, and a multiple of a cache line). A large
 /// array is mapped from the system, whose pages are zero and take memory only once they are written, so that a
@@ -253,9 +273,9 @@ struct select_state {
 /// symbols before the middle (16 bits each, relative to the superblock). A rank counts from the middle
 /// to the position, so it scans at most half of the block, and touches only the cache lines between the
 /// position and the counts: one line of a 64-byte block, 1.5 lines of a 128-byte block on average and 2
-/// of a 256-byte one. These are the lines that prefetch() fetches; the word-wise rank of x86-64 reads
-/// the half of a 256-byte block (two lines of 64 bytes) without touching its outer line where the position
-/// is not in it.
+/// of a 256-byte one. These are the lines that prefetch() fetches; the vector and word-wise ranks of x86-64
+/// read the half of a 256-byte block (two lines of 64 bytes) without touching its outer line where the
+/// position is not in it.
 ///
 /// Layout: BYTES / 2 - 8 bytes of symbols (the left half), 8 bytes of counts, BYTES / 2 bytes of symbols
 /// (the right half). Symbol t of the block is in byte t / 4 (left half) or 8 + t / 4 (right half), at
@@ -309,7 +329,7 @@ class quad_rank {
         return x & (x >> 1) & 0x55;
     }
 
-    /// Where the word-wise rank of x86-64 reads the bytes [0, 64) and [64, 128) of the half of r in a
+    /// Where the vector and word-wise ranks of x86-64 read the bytes [0, 64) and [64, 128) of the half of r in a
     /// 256-byte block (two lines of 64 bytes; smaller blocks have a half of at most one line, read in place). The
     /// line next to the middle (the second of the left half, which holds the counts, and the first of the right
     /// one) is always needed. The outer line is needed only if r lies in it; otherwise its bytes, all outside the
@@ -331,7 +351,7 @@ class quad_rank {
     /// (negative in the left half). Branch-free on purpose: the position in the block is unpredictable.
     static FMSI2_INLINE int64_t count_from_middle(const block_t &block, size_t r, uint8_t c) {
         const bool right = r >= LEFT_SYMBOLS;
-#ifdef FMSI2_WORDS
+#if defined(FMSI2_WORDS) && !defined(FMSI2_AVX2)
         // The half as BYTES / 16 words of 32 symbols: the occurrences of c are counted in each word under a mask
         // of the symbols between the position and the middle. In the left half these are the symbols from r to
         // the counts (the last word of the half, which is left out); in the right half those before r. No branch
@@ -361,7 +381,34 @@ class quad_rank {
         const size_t first = right ? 0 : r / 4;
         const size_t selected = right ? (r - LEFT_SYMBOLS) / 4 : COUNTS_BYTE - r / 4;
         int64_t sum;
-#ifdef FMSI2_NEON
+#if defined(FMSI2_AVX2)
+        // As the NEON rank, 32 bytes at a time: the symbols equal to c are the set bits 2t of e = x & (x >> 1), for
+        // x the bytes xor the pattern of c; they are summed per nibble ((e & 0x11) + (e >> 2 & 0x11): at most 2 per
+        // vector, at most 8 over the 4 vectors of a half), kept for the selected bytes, and summed up at the end.
+        // The shifts by 16-bit lanes move bits across bytes only into bits that are masked off. The bounds of the
+        // selected bytes are at most 127, so signed comparisons of bytes suffice.
+        (void)base;
+        const uint8_t *low, *high;
+        half_lines(block, r, right, low, high);
+        const __m256i pattern = _mm256_set1_epi8((char)(0x55 * (c ^ 3))), nibble_ones = _mm256_set1_epi8(0x11);
+        const __m256i after = _mm256_set1_epi8((char)((int)first - 1)), end = _mm256_set1_epi8((char)(first + selected));
+        __m256i sums = _mm256_setzero_si256();
+        for (size_t v = 0; v < BYTES / 64; ++v) {
+            const uint8_t *bytes = v < 2 ? low + 32 * v : high + 32 * (v - 2);
+            const __m256i x = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(bytes)), pattern);
+            const __m256i equal = _mm256_and_si256(x, _mm256_srli_epi16(x, 1));
+            const __m256i ones = _mm256_add_epi8(_mm256_and_si256(equal, nibble_ones),
+                                                 _mm256_and_si256(_mm256_srli_epi16(equal, 2), nibble_ones));
+            const __m256i offsets = _mm256_load_si256(reinterpret_cast<const __m256i *>(HALF.offsets + 32 * v));
+            const __m256i in_range = _mm256_and_si256(_mm256_cmpgt_epi8(offsets, after), _mm256_cmpgt_epi8(end, offsets));
+            sums = _mm256_add_epi8(sums, _mm256_and_si256(ones, in_range));
+        }
+        const __m256i nibble = _mm256_set1_epi8(0x0F);
+        const __m256i per_byte = _mm256_add_epi8(_mm256_and_si256(sums, nibble), _mm256_and_si256(_mm256_srli_epi16(sums, 4), nibble));
+        const __m256i totals = _mm256_sad_epu8(per_byte, _mm256_setzero_si256());
+        const __m128i total = _mm_add_epi64(_mm256_castsi256_si128(totals), _mm256_extracti128_si256(totals, 1));
+        sum = _mm_cvtsi128_si64(total) + _mm_extract_epi64(total, 1);
+#elif defined(FMSI2_NEON)
         const uint8x16_t pattern = vdupq_n_u8(0x55 * (c ^ 3)), pairs = vdupq_n_u8(0x55);
         const uint8x16_t first_byte = vdupq_n_u8(first), selected_bytes = vdupq_n_u8(selected);
         uint8x16_t sums = vdupq_n_u8(0);
