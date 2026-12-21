@@ -341,6 +341,7 @@ querying) against an independent reference on generated masked superstrings:
 ```
 make -C tests reference-test-quick   # about 4 minutes
 make -C tests reference-test         # about 40 minutes
+make -C tests rank-paths-test        # the rank in every code path this machine runs (seconds)
 ```
 
 ### Index file format

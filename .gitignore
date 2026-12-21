@@ -1,5 +1,6 @@
 fmsi2
 tests/fmsi-test
+tests/rank-paths-test
 
 src/version.h
 tests/bin/
