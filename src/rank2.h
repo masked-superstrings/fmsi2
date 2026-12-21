@@ -40,6 +40,9 @@
 #define FMSI2_WORDS 1
 #endif
 #endif
+#if defined(__x86_64__) && defined(__BMI2__)
+#include <immintrin.h> // BZHI (low_bits_branchless), also in the portable code
+#endif
 #if defined(FMSI2_WORDS) && defined(FMSI2_NEON)
 #undef FMSI2_NEON
 #define FMSI2_NEON_MASK 1
