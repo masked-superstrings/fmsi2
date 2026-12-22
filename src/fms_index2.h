@@ -230,13 +230,20 @@ inline size_t dollars_before(const index &ix, size_t i) {
     return (size_t)(i > ix.dollar_position) + (size_t)(i > ix.dollar_position2);
 }
 
+/// The number of sentinels before row i if c is A, else 0: what the rank of A at i counts too many. Without a
+/// branch, as the symbol is unpredictable.
+FMSI2_INLINE size_t dollars_before_if_a(size_t i, uint8_t c, uint64_t dollar, uint64_t dollar2) {
+    return ((size_t)(i > dollar) + (size_t)(i > dollar2)) & (0 - (size_t)(c == 0));
+}
+
 /// Go from range (i,j) for pattern P to range for c+P.
 inline void update_range(const index &ix, size_t &i, size_t &j, byte c) {
     size_t count = ix.counts[c];
     size_t rank_i, rank_j;
     ix.bwt.rank_pair(i, j, c, rank_i, rank_j);
     // The sentinels are stored as A in the BWT.
-    size_t dollars_i = c == 0 ? dollars_before(ix, i) : 0, dollars_j = c == 0 ? dollars_before(ix, j) : 0;
+    size_t dollars_i = dollars_before_if_a(i, c, ix.dollar_position, ix.dollar_position2);
+    size_t dollars_j = dollars_before_if_a(j, c, ix.dollar_position, ix.dollar_position2);
     i = count + rank_i - dollars_i;
     j = count + rank_j - dollars_j;
 }
@@ -1313,7 +1320,8 @@ void lookup_streaming(const index &ix, const ranks_t &bwt, const char *sequence,
     auto extend = [&](size_t &i, size_t &j, byte c) FMSI2_INLINE_LAMBDA {
         size_t rank_i, rank_j;
         bwt.rank_pair_near(i, j, c, rank_i, rank_j);
-        size_t dollars_i = c == 0 ? dollars_before(ix, i) : 0, dollars_j = c == 0 ? dollars_before(ix, j) : 0;
+        size_t dollars_i = dollars_before_if_a(i, c, ix.dollar_position, ix.dollar_position2);
+        size_t dollars_j = dollars_before_if_a(j, c, ix.dollar_position, ix.dollar_position2);
         i = ix.counts[c] + rank_i - dollars_i;
         j = ix.counts[c] + rank_j - dollars_j;
     };
@@ -1323,7 +1331,7 @@ void lookup_streaming(const index &ix, const ranks_t &bwt, const char *sequence,
         uint8_t symbol;
         const size_t rank_i = bwt.rank_symbol(i, c, symbol);
         const bool follows = symbol == c && !(c == 0 && (i == ix.dollar_position || i == ix.dollar_position2));
-        const size_t dollars_i = c == 0 ? dollars_before(ix, i) : 0;
+        const size_t dollars_i = dollars_before_if_a(i, c, ix.dollar_position, ix.dollar_position2);
         i = ix.counts[c] + rank_i - dollars_i;
         j = i + follows;
     };
