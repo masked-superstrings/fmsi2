@@ -131,6 +131,9 @@ struct query_block {
     }
 };
 
+/// White space as isspace() of the C locale (kseq's): space, \t, \n, \v, \f, \r.
+inline bool is_space(char c) { return c == ' ' || (unsigned char)(c - '\t') <= '\r' - '\t'; }
+
 /// Parse the text of a block; false if a sequence is too long.
 ///
 /// The text has no line starting with '+' (the reader sees to it) and ends at the end of the file or
@@ -140,38 +143,45 @@ struct query_block {
 ///  - its name ends at the first white space, the rest of the line is a comment;
 ///  - its sequence is made of the following lines, without the empty ones and without a carriage
 ///    return at the end of a line (unless it is all there is of the sequence, or the last byte of the text).
+/// The sequences, which take at most the bytes of the text, are written in place and cut to their size at the end.
 inline bool parse_block(query_block &b) {
     const char *p = b.raw.data(), *end = p + b.raw.size();
     while (p < end && *p != '>' && *p != '@') ++p;
+    const size_t sequences_size = b.sequences.size();
+    b.sequences.resize(sequences_size + (end - p));
+    char *const sequences = &b.sequences[0];
+    char *at = sequences + sequences_size;
     bool fits = true;
     while (p < end && fits) {
         const char *name = ++p;
         // A header at the very end of the file, with nothing after its first character, is no record.
         if (name == end) break;
-        while (p < end && !isspace((unsigned char)*p)) ++p;
+        while (p < end && !is_space(*p)) ++p;
         size_t name_length = p - name;
         if (p < end && *p++ != '\n') {
             const char *line_end = (const char *)memchr(p, '\n', end - p);
             p = line_end != nullptr ? line_end + 1 : end;
         }
-        size_t offset = b.sequences.size();
+        char *const sequence = at;
         while (p < end && *p != '>' && *p != '@') {
             const char *line = p++;
             if (*line == '\n') continue;
             bool more = p < end;
             const char *line_end = (const char *)memchr(p, '\n', end - p);
             if (line_end == nullptr) line_end = end;
-            b.sequences.append(line, line_end - line);
+            memcpy(at, line, line_end - line);
+            at += line_end - line;
             p = line_end < end ? line_end + 1 : end;
-            if (more && b.sequences.size() - offset > 1 && b.sequences.back() == '\r') b.sequences.pop_back();
+            if (more && at - sequence > 1 && at[-1] == '\r') --at;
         }
-        fits = b.sequences.size() < UINT32_MAX;
+        fits = (size_t)(at - sequences) < UINT32_MAX;
         if (fits) {
-            b.records.push_back({(uint32_t)b.names.size(), (uint32_t)name_length, (uint32_t)offset,
-                                 (uint32_t)(b.sequences.size() - offset)});
+            b.records.push_back({(uint32_t)b.names.size(), (uint32_t)name_length, (uint32_t)(sequence - sequences),
+                                 (uint32_t)(at - sequence)});
             b.names.append(name, name_length);
         }
     }
+    b.sequences.resize(at - sequences);
     b.parsed = true;
     return fits;
 }
@@ -181,7 +191,7 @@ class block_reader {
     gzFile file;
     /// A block is closed once it has this many bytes; a longer sequence is never split.
     size_t block_bytes;
-    /// Number of bytes read from the file at a time.
+    /// The most bytes read from the file at a time.
     size_t read_step;
     /// Bytes read from the file and not yet handed out; they start at the start of a record.
     std::string buffer;
@@ -196,12 +206,14 @@ class block_reader {
     /// The record held by seq does not belong to any block yet.
     bool pending = false;
 
-    /// Read from the file until the buffer has at least the given size.
+    /// Read from the file until the buffer has at least the given size. No more is read than needed, so that
+    /// what is left after a block is cut is a part of a record at most, and moves to the next block cheaply.
     void fill(size_t size) {
         while (!at_end && buffer.size() < size) {
-            size_t old = buffer.size();
-            buffer.resize(old + read_step);
-            int count = gzread(file, &buffer[old], read_step);
+            const size_t old = buffer.size();
+            const unsigned step = (unsigned)std::min<size_t>({size - old, read_step, (size_t)1 << 30});
+            buffer.resize(old + step);
+            int count = gzread(file, &buffer[old], step);
             if (count <= 0) {
                 count = 0;
                 at_end = true;
@@ -257,9 +269,11 @@ class block_reader {
             // Without a further record, the block takes all that has been read.
             end = start != std::string::npos ? start + 1 : buffer.size();
         }
-        b.raw.assign(buffer, 0, end);
+        // The block takes the buffer, and the buffer the rest of it (a part of a record, or nothing).
+        b.raw.swap(buffer);
+        buffer.assign(b.raw, end, std::string::npos);
+        b.raw.resize(end);
         b.parsed = false;
-        buffer.erase(0, end);
         checked -= end;
         return true;
     }
@@ -386,23 +400,35 @@ struct block_worker {
         start = std::chrono::steady_clock::now();
         std::string &out = b.output;
         out.clear();
-        for (const auto &r : b.records) {
-            out.append(b.names, r.name, r.name_length);
-            out.push_back('\t');
-            size_t count = r.length >= k ? r.length - k + 1 : 0;
-            if (hashes) {
+        if (hashes) {
+            for (const auto &r : b.records) {
+                out.append(b.names, r.name, r.name_length);
+                out.push_back('\t');
+                size_t count = r.length >= k ? r.length - k + 1 : 0;
                 char number[24];
                 for (size_t i = 0; i < count; ++i) {
                     if (i > 0) out.push_back(',');
                     char *end = std::to_chars(number, number + sizeof(number), (int64_t)results[r.offset + i]).ptr;
                     out.append(number, end - number);
                 }
-            } else {
-                size_t at = out.size();
-                out.resize(at + count);
-                for (size_t i = 0; i < count; ++i) out[at + i] = (char)('0' + results[r.offset + i]);
+                out.push_back('\n');
             }
-            out.push_back('\n');
+        } else {
+            // A line per record: the name, a tabulator, a digit per k-mer; written in place.
+            size_t size = 0;
+            for (const auto &r : b.records) size += r.name_length + 2 + (r.length >= k ? r.length - k + 1 : 0);
+            out.resize(size);
+            char *at = &out[0];
+            for (const auto &r : b.records) {
+                memcpy(at, b.names.data() + r.name, r.name_length);
+                at += r.name_length;
+                *at++ = '\t';
+                const size_t count = r.length >= k ? r.length - k + 1 : 0;
+                const out_t *result = results.data() + r.offset;
+                for (size_t i = 0; i < count; ++i) at[i] = (char)('0' + result[i]);
+                at += count;
+                *at++ = '\n';
+            }
         }
         stats.format += seconds_since(start);
         return fits;
