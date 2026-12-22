@@ -473,6 +473,25 @@ class quad_rank {
         blocks_[i / BLOCK_SYMBOLS].bytes[byte_of(r)] |= c << (2 * (r % 4));
     }
 
+    /// Add the numbers of occurrences of the four symbols in the bytes [0, count) to totals (count a multiple
+    /// of 8): those of 1, 2 and 3 by a popcount per word, those of 0 as the rest.
+    static void count_symbols(const uint8_t *bytes, size_t count, uint64_t totals[4]) {
+        const uint64_t low = 0x5555555555555555ULL;
+        uint64_t ones = 0, twos = 0, threes = 0;
+        for (size_t w = 0; w < count; w += 8) {
+            uint64_t word;
+            memcpy(&word, bytes + w, 8);
+            const uint64_t first = word & low, second = (word >> 1) & low;
+            ones += __builtin_popcountll(first & ~second);
+            twos += __builtin_popcountll(second & ~first);
+            threes += __builtin_popcountll(first & second);
+        }
+        totals[0] += 4 * count - ones - twos - threes;
+        totals[1] += ones;
+        totals[2] += twos;
+        totals[3] += threes;
+    }
+
     /// Compute the rank counts; to be called once after all symbols are set.
     void finalize(unsigned threads = 1) {
         // The counts of a block are relative to its superblock, so the superblocks are counted independently
@@ -481,20 +500,19 @@ class quad_rank {
         supers_.assign(blocks_.size() / SUPER_BLOCKS + 1, super_block{{0, 0, 0, 0}});
         std::vector<super_block> sums(count, super_block{{0, 0, 0, 0}});
         size_t chunk = std::max<size_t>(1, parallel_chunk_items / (SUPER_BLOCKS * BLOCK_SYMBOLS));
+        static_assert(COUNTS_BYTE % 8 == 0 && BYTES % 16 == 0, "halves must be whole words");
         parallel_chunks(count, threads, chunk, [&](size_t begin, size_t end, unsigned) {
             for (size_t s = begin; s < end; ++s) {
                 uint64_t totals[4] = {0, 0, 0, 0};
                 size_t last = std::min(blocks_.size(), (s + 1) * SUPER_BLOCKS);
                 for (size_t b = s * SUPER_BLOCKS; b < last; ++b) {
-                    for (size_t r = 0; r < BLOCK_SYMBOLS; ++r) {
-                        if (r == LEFT_SYMBOLS) {
-                            for (int c = 0; c < 4; ++c) {
-                                uint16_t relative = (uint16_t)totals[c];
-                                memcpy(blocks_[b].bytes + COUNTS_BYTE + 2 * c, &relative, 2);
-                            }
-                        }
-                        totals[(blocks_[b].bytes[byte_of(r)] >> (2 * (r % 4))) & 3]++;
+                    // The symbols of the left half, the counts after them, the symbols of the right half.
+                    count_symbols(blocks_[b].bytes, COUNTS_BYTE, totals);
+                    for (int c = 0; c < 4; ++c) {
+                        uint16_t relative = (uint16_t)totals[c];
+                        memcpy(blocks_[b].bytes + COUNTS_BYTE + 2 * c, &relative, 2);
                     }
+                    count_symbols(blocks_[b].bytes + BYTES / 2, BYTES / 2, totals);
                 }
                 for (int c = 0; c < 4; ++c) sums[s].counts[c] = totals[c];
             }
