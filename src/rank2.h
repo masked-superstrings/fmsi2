@@ -334,6 +334,45 @@ class quad_rank {
     };
     static inline const offset_table HALF{};
 
+    /// The masks of the symbols that the AVX2 rank counts in a half (BYTES / 2 bytes): the bytes [BYTES / 2 - n / 4,
+    /// BYTES - n / 4) of window[n % 4] select the first n symbols of a half (bits 2t of their bytes): BYTES / 2 bytes
+    /// 0x55, the byte of n % 4 symbols, zeros. flip[0] selects the symbols of the left half (not the counts), flip[1]
+    /// nothing: the mask xor flip[right] selects the symbols from the position to the counts in the left half.
+    struct mask_table {
+        alignas(64) uint8_t window[4][BYTES];
+        alignas(64) uint8_t flip[2][BYTES / 2];
+        mask_table() {
+            for (size_t q = 0; q < 4; ++q) {
+                for (size_t byte = 0; byte < BYTES; ++byte) {
+                    window[q][byte] = byte < BYTES / 2 ? 0x55 : byte == BYTES / 2 ? (uint8_t)(0x55 & ((1u << (2 * q)) - 1)) : 0;
+                }
+            }
+            for (size_t byte = 0; byte < BYTES / 2; ++byte) {
+                flip[0][byte] = byte < COUNTS_BYTE ? 0x55 : 0;
+                flip[1][byte] = 0;
+            }
+        }
+    };
+    static inline const mask_table MASKS{};
+
+    /// For blocks of 64 bytes, whose half is one vector of 32 bytes: the mask of the symbols counted for each
+    /// position of a block, as MASKS gives it (7 KiB), so that it is one load.
+    struct position_mask_table {
+        alignas(64) uint8_t masks[BLOCK_SYMBOLS][BYTES / 2];
+        position_mask_table() {
+            // Built on its own (the order of the initialization of the tables is not defined).
+            for (size_t r = 0; r < BLOCK_SYMBOLS; ++r) {
+                const bool right = r >= LEFT_SYMBOLS;
+                const size_t n = right ? r - LEFT_SYMBOLS : r;
+                for (size_t byte = 0; byte < BYTES / 2; ++byte) {
+                    const uint8_t first = byte < n / 4 ? 0x55 : byte == n / 4 ? (uint8_t)(0x55 & ((1u << (2 * (n % 4))) - 1)) : 0;
+                    masks[r][byte] = right ? first : (uint8_t)(first ^ (byte < COUNTS_BYTE ? 0x55 : 0));
+                }
+            }
+        }
+    };
+    static inline const position_mask_table POSITION_MASKS{};
+
     size_t size_ = 0;
     aligned_array<block_t> blocks_;
     std::vector<super_block> supers_;
@@ -378,7 +417,45 @@ class quad_rank {
     /// (negative in the left half). Branch-free on purpose: the position in the block is unpredictable.
     static FMSI2_INLINE int64_t count_from_middle(const block_t &block, size_t r, uint8_t c) {
         const bool right = r >= LEFT_SYMBOLS;
-#if defined(FMSI2_WORDS) && !defined(FMSI2_AVX2)
+#if defined(FMSI2_AVX2)
+        // The half is read by the lines of half_lines(), 32 bytes at a time: the symbols equal to c are the set bits
+        // 2t of x & (x >> 1), for x the bytes xor the pattern of c; those counted are selected by a mask of whole
+        // symbols from MASKS (the n symbols of the half before the position, flipped within the symbols in the
+        // left half), counted per byte (a table of the nibbles) and summed up by SAD. The half and the mask follow
+        // from the position by arithmetic, without a branch: the position is unpredictable. The shifts by 16-bit
+        // lanes move bits across bytes only into bits that are masked off.
+        const size_t h = (size_t)right;
+        const __m256i pattern = _mm256_set1_epi8((char)(0x55 * (c ^ 3))), nibble = _mm256_set1_epi8(0x0F);
+        const __m256i ones = _mm256_setr_epi8(0, 1, 0, 1, 1, 2, 1, 2, 0, 1, 0, 1, 1, 2, 1, 2,
+                                              0, 1, 0, 1, 1, 2, 1, 2, 0, 1, 0, 1, 1, 2, 1, 2);
+        auto count = [&](const uint8_t *bytes, const __m256i mask) FMSI2_INLINE_LAMBDA {
+            const __m256i x = _mm256_xor_si256(_mm256_load_si256(reinterpret_cast<const __m256i *>(bytes)), pattern);
+            const __m256i equal = _mm256_and_si256(_mm256_and_si256(x, _mm256_srli_epi16(x, 1)), mask);
+            return _mm256_add_epi8(_mm256_shuffle_epi8(ones, _mm256_and_si256(equal, nibble)),
+                                   _mm256_shuffle_epi8(ones, _mm256_and_si256(_mm256_srli_epi16(equal, 4), nibble)));
+        };
+        __m256i sums;
+        if constexpr (BYTES == 64) {
+            sums = count(block.bytes + 32 * h, _mm256_load_si256(reinterpret_cast<const __m256i *>(POSITION_MASKS.masks[r])));
+        } else {
+            const size_t n = r - h * LEFT_SYMBOLS;
+            const uint8_t *low, *high;
+            half_lines(block, r, right, low, high);
+            const uint8_t *window = MASKS.window[n % 4] + BYTES / 2 - n / 4, *flip = MASKS.flip[h];
+            sums = _mm256_setzero_si256();
+            for (size_t v = 0; v < BYTES / 64; ++v) {
+                const __m256i mask = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(window + 32 * v)),
+                                                      _mm256_load_si256(reinterpret_cast<const __m256i *>(flip + 32 * v)));
+                sums = _mm256_add_epi8(sums, count(v < 2 ? low + 32 * v : high + 32 * (v - 2), mask));
+            }
+        }
+        const __m256i totals = _mm256_sad_epu8(sums, _mm256_setzero_si256());
+        const __m128i total = _mm_add_epi64(_mm256_castsi256_si128(totals), _mm256_extracti128_si256(totals, 1));
+        const int64_t sum = _mm_cvtsi128_si64(total) + _mm_extract_epi64(total, 1);
+        // Negated in the left half: sign is 0 or -1.
+        const int64_t sign = (int64_t)h - 1;
+        return (sum ^ sign) - sign;
+#elif defined(FMSI2_WORDS)
         // The half as BYTES / 16 words of 32 symbols: the occurrences of c are counted in each word under a mask
         // of the symbols between the position and the middle. In the left half these are the symbols from r to
         // the counts (the last word of the half, which is left out); in the right half those before r. No branch
@@ -408,33 +485,7 @@ class quad_rank {
         const size_t first = right ? 0 : r / 4;
         const size_t selected = right ? (r - LEFT_SYMBOLS) / 4 : COUNTS_BYTE - r / 4;
         int64_t sum;
-#if defined(FMSI2_AVX2)
-        // As the NEON rank, 32 bytes at a time: the symbols equal to c are the set bits 2t of e = x & (x >> 1), for
-        // x the bytes xor the pattern of c; they are summed per nibble ((e & 0x11) + (e >> 2 & 0x11): at most 2 per
-        // vector, at most 8 over the 4 vectors of a half), kept for the selected bytes, and summed up at the end.
-        // The shifts by 16-bit lanes move bits across bytes only into bits that are masked off. The bounds of the
-        // selected bytes are at most 127, so signed comparisons of bytes suffice.
-        const uint8_t *low, *high;
-        half_lines(block, r, right, low, high);
-        const __m256i pattern = _mm256_set1_epi8((char)(0x55 * (c ^ 3))), nibble_ones = _mm256_set1_epi8(0x11);
-        const __m256i after = _mm256_set1_epi8((char)((int)first - 1)), end = _mm256_set1_epi8((char)(first + selected));
-        __m256i sums = _mm256_setzero_si256();
-        for (size_t v = 0; v < BYTES / 64; ++v) {
-            const uint8_t *bytes = v < 2 ? low + 32 * v : high + 32 * (v - 2);
-            const __m256i x = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(bytes)), pattern);
-            const __m256i equal = _mm256_and_si256(x, _mm256_srli_epi16(x, 1));
-            const __m256i ones = _mm256_add_epi8(_mm256_and_si256(equal, nibble_ones),
-                                                 _mm256_and_si256(_mm256_srli_epi16(equal, 2), nibble_ones));
-            const __m256i offsets = _mm256_load_si256(reinterpret_cast<const __m256i *>(HALF.offsets + 32 * v));
-            const __m256i in_range = _mm256_and_si256(_mm256_cmpgt_epi8(offsets, after), _mm256_cmpgt_epi8(end, offsets));
-            sums = _mm256_add_epi8(sums, _mm256_and_si256(ones, in_range));
-        }
-        const __m256i nibble = _mm256_set1_epi8(0x0F);
-        const __m256i per_byte = _mm256_add_epi8(_mm256_and_si256(sums, nibble), _mm256_and_si256(_mm256_srli_epi16(sums, 4), nibble));
-        const __m256i totals = _mm256_sad_epu8(per_byte, _mm256_setzero_si256());
-        const __m128i total = _mm_add_epi64(_mm256_castsi256_si128(totals), _mm256_extracti128_si256(totals, 1));
-        sum = _mm_cvtsi128_si64(total) + _mm_extract_epi64(total, 1);
-#elif defined(FMSI2_NEON)
+#if defined(FMSI2_NEON)
         const uint8_t *low, *high;
         half_lines(block, r, right, low, high);
         const uint8x16_t pattern = vdupq_n_u8(0x55 * (c ^ 3)), pairs = vdupq_n_u8(0x55);
