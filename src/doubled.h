@@ -291,9 +291,14 @@ lf_mapping make_lf_mapping(const text &t, const sa_t *sa, unsigned threads) {
     lf.bwt = fmsi2::quad_sequence(rows, 64);
     std::vector<std::array<uint64_t, 4>> counted(threads, std::array<uint64_t, 4>{0, 0, 0, 0});
     std::vector<uint64_t> dollars(threads, NONE);
-    // Four symbols make a byte, so the threads write to different bytes.
+    // Four symbols make a byte, so the threads write to different bytes. The symbols before the suffixes a few
+    // rows ahead are prefetched: the suffixes start anywhere in X.
     parallel_chunks(rows, threads, parallel_chunk(4), [&](size_t begin, size_t end, unsigned thread) {
         for (size_t r = begin; r < end; ++r) {
+            if (r + ROW_PREFETCH < end) {
+                const uint64_t ahead = sa[r + ROW_PREFETCH];
+                __builtin_prefetch(codes + ahead - (ahead > 0));
+            }
             uint64_t p = sa[r];
             uint8_t c = p == 0 ? 0 : codes[p - 1] - 1;
             if (p == 0) dollars[thread] = r;
