@@ -466,12 +466,36 @@ inline size_t mbwt_sample_step = 0;
 /// Whether the constructions of the MBWT also fill mbwt::same_kmer (one more bit per row while constructing).
 inline bool mbwt_with_same_kmer = false;
 
-/// Whether two strings of k letters are the same, whatever their case.
+/// Whether two strings of k letters are the same, whatever their case: by words of 8 characters, the last one
+/// ending with the strings (the bytes differ in no other bit than that of the case, 0x20).
 inline bool same_letters(const char *a, const char *b, size_t k) {
-    for (size_t t = 0; t < k; ++t) {
-        if ((a[t] ^ b[t]) & 0xDF) return false;
+    if (k < 8) {
+        for (size_t t = 0; t < k; ++t) {
+            if ((a[t] ^ b[t]) & 0xDF) return false;
+        }
+        return true;
     }
-    return true;
+    const uint64_t letters = 0xDFDFDFDFDFDFDFDFULL;
+    uint64_t x, y;
+    for (size_t t = 0; t + 8 < k; t += 8) {
+        memcpy(&x, a + t, 8);
+        memcpy(&y, b + t, 8);
+        if ((x ^ y) & letters) return false;
+    }
+    memcpy(&x, a + k - 8, 8);
+    memcpy(&y, b + k - 8, 8);
+    return ((x ^ y) & letters) == 0;
+}
+
+/// Whether the superstring has no other characters than A, C, G and T, in either case.
+inline bool only_nucleotides(const std::string &ms, unsigned threads = 1) {
+    std::atomic<bool> other{false};
+    parallel_chunks(ms.size(), threads, parallel_chunk(1), [&](size_t begin, size_t end, unsigned) {
+        uint8_t codes = 0;
+        for (size_t i = begin; i < end; ++i) codes |= nucleotideToInt[(uint8_t)ms[i]];
+        if (codes & 4) other = true;
+    });
+    return !other;
 }
 
 /// Suffix array of the superstring, including the empty suffix, by QSufSort (16 bytes per character).
@@ -528,9 +552,17 @@ std::vector<sa_t> suffix_array_libsais(const std::string &ms, unsigned threads =
 template <typename T, typename sa_t>
 mbwt mbwt_from_suffix_array(std::string &ms, const sa_t *sa, int k, bool use_klcp, unsigned threads = 1) {
     mbwt result;
-    if (use_klcp) {
+    // For a superstring of nucleotides, the kLCP array comes with the BWT: the (k - 1)-mers of the suffixes of two
+    // neighbouring rows are the same iff their letters are, whatever their case, and the letters are read with the
+    // character before the suffix and its case, in one access to the text per row (the suffixes start anywhere in
+    // the superstring: each access is a miss of the cache). Other characters (which the 2-bit codes of
+    // construct_klcp do not tell apart from all nucleotides) keep the pass of construct_klcp.
+    const bool klcp_with_bwt = use_klcp && only_nucleotides(ms, threads);
+    if (use_klcp && !klcp_with_bwt) {
         result.klcp = construct_klcp<T, sa_t>(sa, ms, k-1, threads);
         build_phases.lap("klcp");
+    } else if (klcp_with_bwt) {
+        result.klcp = sdsl::bit_vector(ms.size() + 1, 0);
     }
 
     result.sa_transformed_mask = sdsl::bit_vector(ms.size() + 1);
@@ -538,23 +570,33 @@ mbwt mbwt_from_suffix_array(std::string &ms, const sa_t *sa, int k, bool use_klc
     const size_t step = mbwt_sample_step;
     if (step != 0) result.samples.assign(ms.size() / step, 0);
     result.bwt.resize(ms.size() + 1);
-    // A chunk is a whole number of 64-bit words of the mask. The characters next to the suffixes
-    // a few steps ahead are prefetched, as the suffixes start anywhere in the superstring.
+    // A chunk is a whole number of 64-bit words of the mask. The characters of the suffixes a few steps ahead are
+    // prefetched, from the one before the suffix to the last one of its k-mer (at most two lines).
     parallel_chunks(ms.size() + 1, threads, parallel_chunk(64), [&](size_t begin, size_t end, unsigned) {
         const char *text = ms.data();
         byte *bwt = result.bwt.data();
         uint64_t *mask = result.sa_transformed_mask.data();
         uint64_t *same = result.same_kmer.size() > 0 ? result.same_kmer.data() : nullptr;
+        uint64_t *klcp = klcp_with_bwt ? result.klcp.data() : nullptr;
         const size_t n = ms.size(), length = (size_t)k;
         for (size_t i = begin; i < end; ++i) {
-            if (i + PREFETCH_DISTANCE <= ms.size()) __builtin_prefetch(text + sa[i + PREFETCH_DISTANCE]);
+            if (i + PREFETCH_DISTANCE <= ms.size()) {
+                const size_t ahead = sa[i + PREFETCH_DISTANCE];
+                __builtin_prefetch(text + ahead - (ahead > 0));
+                if (klcp != nullptr || same != nullptr) __builtin_prefetch(text + std::min(ahead + length - 1, n));
+            }
             size_t sa_i = sa[i];
             // Each sampled position is the suffix of one row, so the threads write to different entries.
             if (step != 0 && sa_i != 0 && sa_i % step == 0) result.samples[sa_i / step - 1] = i;
-            if (same != nullptr && i < n) {
+            if ((same != nullptr || klcp != nullptr) && i < n) {
                 const size_t next = sa[i + 1];
-                if (sa_i + length <= n && next + length <= n && same_letters(text + sa_i, text + next, length)) {
-                    same[i >> 6] |= 1ULL << (i & 63);
+                // Suffixes of at least k - 1 characters with the same first k - 1 letters, then the k-th one.
+                if (sa_i + length - 1 <= n && next + length - 1 <= n && same_letters(text + sa_i, text + next, length - 1)) {
+                    if (klcp != nullptr) klcp[i >> 6] |= 1ULL << (i & 63);
+                    if (same != nullptr && sa_i + length <= n && next + length <= n &&
+                        !((text[sa_i + length - 1] ^ text[next + length - 1]) & 0xDF)) {
+                        same[i >> 6] |= 1ULL << (i & 63);
+                    }
                 }
             }
             if (sa_i == 0) {
@@ -567,7 +609,7 @@ mbwt mbwt_from_suffix_array(std::string &ms, const sa_t *sa, int k, bool use_klc
             }
         }
     });
-    build_phases.lap("bwt_mask");
+    build_phases.lap(klcp_with_bwt ? "bwt_mask_klcp" : "bwt_mask");
     return result;
 }
 

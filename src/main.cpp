@@ -191,6 +191,7 @@ static int usage_clean() {
 
 static int version() {
   std::cout << VERSION << std::endl;
+  std::cout << "code paths: " << fmsi2::rank_code_paths() << std::endl;
   return 0;
 }
 

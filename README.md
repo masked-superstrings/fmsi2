@@ -84,8 +84,10 @@ FMSI 1 is on [Bioconda](https://bioconda.github.io/) (`conda install bioconda::f
 Notes on compiling:
 
 - The code is compiled with `-march=native` (`make ARCH=...` changes it). The fast code paths need NEON on ARM
-  (always there) or POPCNT and SSE4.1 on x86-64 (`ARCH=x86-64-v2` or later; BMI2 is used if available); other targets
-  run portable code, which is correct but slower.
+  (always there) or POPCNT and SSE4.1 on x86-64 (`ARCH=x86-64-v2` or later; AVX2 and BMI2 are used if available,
+  `ARCH=x86-64-v3` or later); other targets run portable code, which is correct but slower. The rank assumes cache
+  lines of 128 bytes on Apple Silicon and of 64 bytes elsewhere (`make FMSI2_FLAGS=-DFMSI2_CACHE_LINE=128` or `=64`
+  sets it). `fmsi2 -v` names the code paths compiled and the size of a line.
 - OpenMP: GCC and LLVM clang take `-fopenmp` as they are. Apple clang has no OpenMP runtime: install the one of
   Homebrew (`brew install libomp`), which `make` then finds, or compile everything with the GCC of Homebrew
   (`make CC=gcc-16 CXX=g++-16` from a clean checkout). `make OPENMP=0` switches OpenMP off; `make` prints which it is.
@@ -340,6 +342,7 @@ querying) against an independent reference on generated masked superstrings:
 ```
 make -C tests reference-test-quick   # about 4 minutes
 make -C tests reference-test         # about 40 minutes
+make -C tests rank-paths-test        # the rank in every code path this machine runs (seconds)
 ```
 
 ### Index file format

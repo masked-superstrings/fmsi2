@@ -230,13 +230,20 @@ inline size_t dollars_before(const index &ix, size_t i) {
     return (size_t)(i > ix.dollar_position) + (size_t)(i > ix.dollar_position2);
 }
 
+/// The number of sentinels before row i if c is A, else 0: what the rank of A at i counts too many. Without a
+/// branch, as the symbol is unpredictable.
+FMSI2_INLINE size_t dollars_before_if_a(size_t i, uint8_t c, uint64_t dollar, uint64_t dollar2) {
+    return ((size_t)(i > dollar) + (size_t)(i > dollar2)) & (0 - (size_t)(c == 0));
+}
+
 /// Go from range (i,j) for pattern P to range for c+P.
 inline void update_range(const index &ix, size_t &i, size_t &j, byte c) {
     size_t count = ix.counts[c];
     size_t rank_i, rank_j;
     ix.bwt.rank_pair(i, j, c, rank_i, rank_j);
     // The sentinels are stored as A in the BWT.
-    size_t dollars_i = c == 0 ? dollars_before(ix, i) : 0, dollars_j = c == 0 ? dollars_before(ix, j) : 0;
+    size_t dollars_i = dollars_before_if_a(i, c, ix.dollar_position, ix.dollar_position2);
+    size_t dollars_j = dollars_before_if_a(j, c, ix.dollar_position, ix.dollar_position2);
     i = count + rank_i - dollars_i;
     j = count + rank_j - dollars_j;
 }
@@ -972,20 +979,26 @@ struct lookup_stats {
     }
 };
 
+template <bool hashes, typename out_t, bool both, typename ranks_t>
+void lookup_words(const index &ix, const ranks_t &bwt, const char *sequence, const uint32_t *offsets, size_t count,
+                  out_t *out, unsigned batch_size, lookup_stats &stats);
+
 /// Look up the k-mers starting at the given offsets of the sequence, [batch_size] of them at a time.
 /// For each k-mer, out[offset] is set to its presence (0/1), or to its hash (-1 if absent) if [hashes].
 /// A k-mer is represented if the k-mer or its reverse complement has an occurrence set in the mask; if
 /// the index holds both strands, the k-mer itself is searched only, and the hashes are those of the k-mers
-/// as they are (a k-mer and its reverse complement have different hashes).
-template <bool hashes, typename out_t>
-void lookup_one_strand(const index &ix, const char *sequence, const uint32_t *offsets, size_t count, out_t *out,
-                       unsigned batch_size, lookup_stats &stats);
-
+/// as they are (a k-mer and its reverse complement have different hashes). For k <= 32, lookup_words.
 template <bool hashes, typename out_t>
 void lookup_batch(const index &ix, const char *sequence, const uint32_t *offsets, size_t count, out_t *out,
                   unsigned batch_size, lookup_stats &stats) {
-    if (ix.strands == 2 && ix.k <= 32 && ix.prefix_length <= ix.k) {
-        lookup_one_strand<hashes, out_t>(ix, sequence, offsets, count, out, batch_size, stats);
+    if (ix.k <= 32 && ix.prefix_length <= ix.k) {
+        ix.bwt.with_ranks([&](const auto &ranks) {
+            if (ix.strands == 1) {
+                lookup_words<hashes, out_t, true>(ix, ranks, sequence, offsets, count, out, batch_size, stats);
+            } else {
+                lookup_words<hashes, out_t, false>(ix, ranks, sequence, offsets, count, out, batch_size, stats);
+            }
+        });
         return;
     }
     const unsigned k = ix.k;
@@ -1117,35 +1130,117 @@ void lookup_batch(const index &ix, const char *sequence, const uint32_t *offsets
     stats.searches += searches;
 }
 
-/// Lookups on an index of both strands (fmsi2 index --fast) for k <= 32, with the rank structure of the BWT
-/// given (one instantiation per block size): a k-mer is searched as it is only, its symbols packed into a
-/// word in the order of the search, so that a step of a slot is a shift, the ranks, and the prefetch of
-/// the next block(s). Results as in lookup_batch.
-template <bool hashes, typename out_t, typename ranks_t>
-void lookup_one_strand(const index &ix, const ranks_t &bwt, const char *sequence, const uint32_t *offsets,
-                       size_t count, out_t *out, unsigned batch_size, lookup_stats &stats) {
+/// The 2-bit codes of the k <= 32 nucleotides at s (A, C, G, T in either case, the characters valid_run() accepts),
+/// symbol t at bits 2t: eight characters at a time by a word, without reading beyond the k characters.
+FMSI2_INLINE uint64_t pack_nucleotides(const char *s, unsigned k) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (k >= 8) {
+        // Bits 1 and 2 of A, C, G, T (0x41, 0x43, 0x47, 0x54, lower case 0x20 more), xor-ed, are their codes 0 to 3;
+        // the codes of the eight bytes are then gathered into the low 16 bits. The shifts move bits across bytes
+        // only into bits that the masks clear.
+        auto eight = [](const char *at) FMSI2_INLINE_LAMBDA {
+            uint64_t x;
+            memcpy(&x, at, 8);
+            x = ((x >> 1) ^ (x >> 2)) & 0x0303030303030303ULL;
+            x = (x | (x >> 6)) & 0x000F000F000F000FULL;
+            x = (x | (x >> 12)) & 0x000000FF000000FFULL;
+            return (x | (x >> 24)) & 0xFFFFULL;
+        };
+        uint64_t symbols = 0;
+        unsigned t = 0;
+        for (; t + 8 <= k; t += 8) symbols |= eight(s + t) << (2 * t);
+        // The last characters, by the word that ends with the k-mer.
+        if (t < k) symbols |= eight(s + k - 8) << (2 * (k - 8));
+        return symbols;
+    }
+#endif
+    uint64_t symbols = 0;
+    for (unsigned t = 0; t < k; ++t) symbols |= (uint64_t)nucleotideToInt[(uint8_t)s[t]] << (2 * t);
+    return symbols;
+}
+
+/// The 2-bit symbols of a sequence of k <= 32 symbols (symbol t at bits 2t) in the reverse order.
+FMSI2_INLINE uint64_t reverse_symbols(uint64_t x, unsigned k) {
+    x = ((x >> 2) & 0x3333333333333333ULL) | ((x & 0x3333333333333333ULL) << 2);
+    x = ((x >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((x & 0x0F0F0F0F0F0F0F0FULL) << 4);
+    return __builtin_bswap64(x) >> (64 - 2 * k);
+}
+
+/// Lookups for k <= 32, with the rank structure of the BWT given (one instantiation per block size): lookup_batch with
+/// each k-mer packed into a word when it is loaded, so that a step is a shift, the ranks and the prefetches. On an index
+/// of one strand (both), the k-mer and its reverse complement are tried as lookup_batch tries them; on an index of both
+/// strands, which has two sentinels, the k-mer only. The slots go through the states of lookup_batch in the same
+/// passes, so that the strands are tried in the same order and the results and the statistics are the same.
+///
+/// A step works on the critical path of the loop: an interval of one row (most of them) is followed by one rank, which
+/// reads the symbol of the row too, and only a wider interval is ranked twice, a choice known early. What waits for
+/// the result of a step is kept short: the next block is prefetched without a branch (also when the interval became
+/// empty), and the second end of an interval only where the interval was wider than a row before the step. (A branch
+/// or a prefetch that waits for the ranks holds the out-of-order window of the processor, which overlaps the steps of
+/// the slots, and costs more than the prefetch it saves.)
+template <bool hashes, typename out_t, bool both, typename ranks_t>
+void lookup_words(const index &ix, const ranks_t &bwt, const char *sequence, const uint32_t *offsets, size_t count,
+                  out_t *out, unsigned batch_size, lookup_stats &stats) {
     const unsigned k = ix.k;
     const unsigned p = ix.prefix_length;
     const uint64_t counts[4] = {ix.counts[0], ix.counts[1], ix.counts[2], ix.counts[3]};
     const uint64_t dollar = ix.dollar_position, dollar2 = ix.dollar_position2;
     const bool mask_has_directory = ix.mask_has_directory();
+    const uint64_t symbols_mask = k == 32 ? ~0ULL : ((uint64_t)1 << (2 * k)) - 1;
+    const uint64_t key_mask = p == 32 ? ~0ULL : ((uint64_t)1 << (2 * p)) - 1;
 
     enum : uint8_t { SEARCH, START, LOCATE_MASK, MASK, IDLE };
     struct slot {
         size_t i, j;
-        /// The symbols still to be searched, the next one in the lowest two bits.
+        /// The symbols still to be searched on the strand, the next one in the lowest two bits.
         uint64_t rest;
         /// The key of the table (START), or the value returned by mask_prefetch(i) (MASK).
         uint64_t key_or_hint;
+        /// The k-mer, symbol t at bits 2t.
+        uint64_t kmer;
         uint32_t offset;
         /// Number of symbols still to be searched.
         uint8_t left;
         uint8_t state;
+        /// Whether the reverse complement is being searched, and whether it is the second strand tried.
+        uint8_t reverse, second;
     };
     std::vector<slot> slots(std::max(1u, batch_size));
     size_t next = 0, active = slots.size();
-    uint64_t found = 0, steps = 0;
+    // Saturating counter predicting the strand of the next k-mer from the previous hits (both).
+    int score = 0;
+    uint64_t found = 0, steps = 0, searches = 0;
 
+    // The sentinels (stored as A) before row i if c is A; whether row i is a sentinel. An index of one strand has one.
+    auto dollars = [&](size_t i, unsigned c) FMSI2_INLINE_LAMBDA {
+        size_t before = (size_t)(i > dollar);
+        if constexpr (!both) before += (size_t)(i > dollar2);
+        return before & (0 - (size_t)(c == 0));
+    };
+    auto sentinel = [&](size_t i) FMSI2_INLINE_LAMBDA {
+        bool is = i == dollar;
+        if constexpr (!both) is |= i == dollar2;
+        return is;
+    };
+    auto begin_strand = [&](slot &s) {
+        ++searches;
+        // The string searched (the k-mer or its reverse complement), and the same read backwards, in which order
+        // the search goes: the first p symbols of that give the key, the others are searched one by one.
+        const uint64_t backwards = reverse_symbols(s.kmer, k);
+        const uint64_t text = s.reverse ? ~backwards & symbols_mask : s.kmer;
+        const uint64_t order = s.reverse ? ~s.kmer & symbols_mask : backwards;
+        s.rest = p == k ? 0 : order >> (2 * p);
+        s.left = (uint8_t)(k - p);
+        if (p == 0) {
+            s.i = 0;
+            s.j = ix.size;
+            s.state = SEARCH;
+            return;
+        }
+        s.key_or_hint = (text >> (2 * (k - p))) & key_mask;
+        s.state = START;
+        ix.prefix_prefetch(s.key_or_hint);
+    };
     auto load = [&](slot &s) {
         if (next == count) {
             s.state = IDLE;
@@ -1153,25 +1248,24 @@ void lookup_one_strand(const index &ix, const ranks_t &bwt, const char *sequence
             return;
         }
         s.offset = offsets[next++];
-        const char *kmer = sequence + s.offset;
-        // The search goes from the last symbol of the k-mer to the first one.
-        uint64_t key = 0, rest = 0;
-        for (unsigned t = 0; t < p; ++t) key = (key << 2) | nucleotideToInt[(uint8_t)kmer[k - 1 - t]];
-        for (unsigned t = p; t < k; ++t) rest |= (uint64_t)nucleotideToInt[(uint8_t)kmer[k - 1 - t]] << (2 * (t - p));
-        s.rest = rest;
-        s.left = k - p;
-        if (p == 0) {
-            s.i = 0;
-            s.j = ix.size;
-            s.state = SEARCH;
+        s.kmer = pack_nucleotides(sequence + s.offset, k);
+        s.reverse = both && score < 0;
+        s.second = 0;
+        begin_strand(s);
+    };
+    auto strand_failed = [&](slot &s) {
+        if (!both || s.second) {
+            out[s.offset] = hashes ? -1 : 0;
+            load(s);
         } else {
-            s.key_or_hint = key;
-            s.state = START;
-            ix.prefix_prefetch(key);
+            s.second = 1;
+            s.reverse ^= 1;
+            begin_strand(s);
         }
     };
     auto to_mask = [&](slot &s) {
         if (mask_has_directory) {
+            // The directory of the mask is hardly in the cache after a whole search.
             s.state = LOCATE_MASK;
             ix.mask_prefetch_directory(s.i);
         } else {
@@ -1184,24 +1278,27 @@ void lookup_one_strand(const index &ix, const ranks_t &bwt, const char *sequence
     while (active > 0) {
         for (slot &s : slots) {
             if (__builtin_expect(s.state == SEARCH, 1)) {
-                const uint8_t c = s.rest & 3;
+                const unsigned c = (unsigned)(s.rest & 3);
                 s.rest >>= 2;
-                size_t rank_i, rank_j;
-                bwt.rank_pair(s.i, s.j, c, rank_i, rank_j);
-                // The sentinels are stored as A.
-                const size_t dollars_i = c == 0 ? (s.i > dollar) + (s.i > dollar2) : 0;
-                const size_t dollars_j = c == 0 ? (s.j > dollar) + (s.j > dollar2) : 0;
-                s.i = counts[c] + rank_i - dollars_i;
-                s.j = counts[c] + rank_j - dollars_j;
+                const size_t i = s.i, j = s.j;
+                uint8_t symbol;
+                const size_t first = counts[c] + bwt.rank_symbol(i, (uint8_t)c, symbol) - dollars(i, c);
+                size_t last;
+                if (j == i + 1) {
+                    // The row stays an occurrence if its symbol is c (and it is no sentinel).
+                    last = first + (size_t)((symbol == c) & !sentinel(i));
+                } else {
+                    last = counts[c] + bwt.rank_inlined(j, (uint8_t)c) - dollars(j, c);
+                    bwt.prefetch(last);
+                }
+                bwt.prefetch(first);
+                s.i = first;
+                s.j = last;
                 ++steps;
-                if (s.i == s.j) {
-                    out[s.offset] = hashes ? -1 : 0;
-                    load(s);
+                if (first == last) {
+                    strand_failed(s);
                 } else if (--s.left == 0) {
                     to_mask(s);
-                } else {
-                    bwt.prefetch(s.i);
-                    if (s.j - s.i > 1) bwt.prefetch(s.j);
                 }
                 continue;
             }
@@ -1209,8 +1306,7 @@ void lookup_one_strand(const index &ix, const ranks_t &bwt, const char *sequence
             case START:
                 ix.prefix_interval(s.key_or_hint, s.i, s.j);
                 if (s.i == s.j) {
-                    out[s.offset] = hashes ? -1 : 0;
-                    load(s);
+                    strand_failed(s);
                 } else if (s.left == 0) {
                     to_mask(s);
                 } else {
@@ -1227,10 +1323,11 @@ void lookup_one_strand(const index &ix, const ranks_t &bwt, const char *sequence
                 if (ix.mask_any(s.i, s.j, s.key_or_hint)) {
                     out[s.offset] = hashes ? (out_t)ix.mask_rank(s.i) : (out_t)1;
                     ++found;
+                    if (both) score = std::max(-7, std::min(7, score + (s.reverse ? -1 : 1)));
+                    load(s);
                 } else {
-                    out[s.offset] = hashes ? -1 : 0;
+                    strand_failed(s);
                 }
-                load(s);
                 break;
             default:
                 break;
@@ -1240,15 +1337,7 @@ void lookup_one_strand(const index &ix, const ranks_t &bwt, const char *sequence
     stats.kmers += count;
     stats.found += found;
     stats.steps += steps;
-    stats.searches += count;
-}
-
-template <bool hashes, typename out_t>
-void lookup_one_strand(const index &ix, const char *sequence, const uint32_t *offsets, size_t count, out_t *out,
-                       unsigned batch_size, lookup_stats &stats) {
-    ix.bwt.with_ranks([&](const auto &ranks) {
-        lookup_one_strand<hashes, out_t>(ix, ranks, sequence, offsets, count, out, batch_size, stats);
-    });
+    stats.searches += searches;
 }
 
 /// A stretch of a query sequence without invalid characters, at least k characters long.
@@ -1313,7 +1402,8 @@ void lookup_streaming(const index &ix, const ranks_t &bwt, const char *sequence,
     auto extend = [&](size_t &i, size_t &j, byte c) FMSI2_INLINE_LAMBDA {
         size_t rank_i, rank_j;
         bwt.rank_pair_near(i, j, c, rank_i, rank_j);
-        size_t dollars_i = c == 0 ? dollars_before(ix, i) : 0, dollars_j = c == 0 ? dollars_before(ix, j) : 0;
+        size_t dollars_i = dollars_before_if_a(i, c, ix.dollar_position, ix.dollar_position2);
+        size_t dollars_j = dollars_before_if_a(j, c, ix.dollar_position, ix.dollar_position2);
         i = ix.counts[c] + rank_i - dollars_i;
         j = ix.counts[c] + rank_j - dollars_j;
     };
@@ -1323,7 +1413,7 @@ void lookup_streaming(const index &ix, const ranks_t &bwt, const char *sequence,
         uint8_t symbol;
         const size_t rank_i = bwt.rank_symbol(i, c, symbol);
         const bool follows = symbol == c && !(c == 0 && (i == ix.dollar_position || i == ix.dollar_position2));
-        const size_t dollars_i = c == 0 ? dollars_before(ix, i) : 0;
+        const size_t dollars_i = dollars_before_if_a(i, c, ix.dollar_position, ix.dollar_position2);
         i = ix.counts[c] + rank_i - dollars_i;
         j = i + follows;
     };

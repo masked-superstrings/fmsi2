@@ -20,10 +20,12 @@
 #include <type_traits>
 #include <vector>
 
-// The rank of a block of 2-bit symbols and the decoding of a block of the packed mask come in three versions:
-// NEON (ARM), words and SSE (x86-64 with POPCNT and SSE4.1, i.e. x86-64-v2 and later; -march=native gives it),
-// and portable code. FMSI2_SCALAR selects the portable code everywhere (for testing); FMSI2_WORDS selects the
-// word-wise rank also on ARM (for testing it there).
+// The rank of a block of 2-bit symbols and the decoding of a block of the packed mask come in several versions:
+// NEON (ARM); on x86-64 with POPCNT and SSE4.1 (x86-64-v2 and later; -march=native gives it), the rank by AVX2
+// where the compiler targets it (x86-64-v3, e.g. Zen 2 and later, Haswell and later), else word by word, and the
+// decoding by SSE; and portable code. FMSI2_SCALAR selects the portable code everywhere (for testing);
+// FMSI2_NO_AVX2 the word-wise rank on x86-64; FMSI2_WORDS the word-wise rank also on ARM (for testing it there).
+// rank_code_paths() names the versions compiled.
 #if defined(__aarch64__) && !defined(FMSI2_SCALAR)
 #include <arm_neon.h>
 #define FMSI2_NEON 1
@@ -31,13 +33,30 @@
 #if defined(__x86_64__) && defined(__POPCNT__) && defined(__SSE4_1__) && !defined(FMSI2_SCALAR)
 #include <immintrin.h>
 #define FMSI2_SSE 1
+#if defined(__AVX2__) && !defined(FMSI2_NO_AVX2) && !defined(FMSI2_WORDS)
+#define FMSI2_AVX2 1
+#endif
 #ifndef FMSI2_WORDS
 #define FMSI2_WORDS 1
 #endif
 #endif
+#if defined(__x86_64__) && defined(__BMI2__)
+#include <immintrin.h> // BZHI (low_bits_branchless), also in the portable code
+#endif
 #if defined(FMSI2_WORDS) && defined(FMSI2_NEON)
 #undef FMSI2_NEON
 #define FMSI2_NEON_MASK 1
+#endif
+
+// The bytes of a cache line of the target: 128 on Apple Silicon, 64 elsewhere (x86-64 and most other ARM
+// processors); -DFMSI2_CACHE_LINE=64 or 128 sets it. With lines of 64 bytes, the vector and word-wise ranks of
+// 256-byte blocks read only the lines that prefetch() fetches (quad_rank::half_lines).
+#ifndef FMSI2_CACHE_LINE
+#if defined(__APPLE__) && defined(__aarch64__)
+#define FMSI2_CACHE_LINE 128
+#else
+#define FMSI2_CACHE_LINE 64
+#endif
 #endif
 
 /// Forces the inlining of what the search loops call at every step: otherwise the compiler may call the rank of
@@ -50,6 +69,30 @@
 #endif
 
 namespace fmsi2 {
+
+static_assert(FMSI2_CACHE_LINE == 64 || FMSI2_CACHE_LINE == 128, "FMSI2_CACHE_LINE must be 64 or 128");
+
+/// The versions of the rank of a block and of the decoding of the packed mask that are compiled (see above), and
+/// the cache lines that the vector and word-wise ranks assume.
+inline const char *rank_code_paths() {
+#define FMSI2_STRING_OF(x) #x
+#define FMSI2_STRING(x) FMSI2_STRING_OF(x)
+#define FMSI2_LINES ", cache lines of " FMSI2_STRING(FMSI2_CACHE_LINE) " bytes"
+#if defined(FMSI2_AVX2)
+    return "rank avx2, mask sse" FMSI2_LINES;
+#elif defined(FMSI2_WORDS) && defined(FMSI2_SSE)
+    return "rank words, mask sse" FMSI2_LINES;
+#elif defined(FMSI2_WORDS) && defined(FMSI2_NEON_MASK)
+    return "rank words, mask neon" FMSI2_LINES;
+#elif defined(FMSI2_NEON)
+    return "rank neon, mask neon" FMSI2_LINES;
+#else
+    return "rank scalar, mask scalar";
+#endif
+#undef FMSI2_LINES
+#undef FMSI2_STRING
+#undef FMSI2_STRING_OF
+}
 
 /// A zero-initialized array aligned to 256 bytes (the largest block, and a multiple of a cache line). A large
 /// array is mapped from the system, whose pages are zero and take memory only once they are written, so that a
@@ -253,7 +296,9 @@ struct select_state {
 /// symbols before the middle (16 bits each, relative to the superblock). A rank counts from the middle
 /// to the position, so it scans at most half of the block, and touches only the cache lines between the
 /// position and the counts: one line of a 64-byte block, 1.5 lines of a 128-byte block on average and 2
-/// of a 256-byte one.
+/// of a 256-byte one (lines of 64 bytes). These are the lines that prefetch() fetches; the vector and word-wise
+/// ranks, which read the half of a block at once, read the outer of the two lines of 64 bytes of the half of a
+/// 256-byte block only where the position is in it (half_lines). With lines of 128 bytes, a half is one line.
 ///
 /// Layout: BYTES / 2 - 8 bytes of symbols (the left half), 8 bytes of counts, BYTES / 2 bytes of symbols
 /// (the right half). Symbol t of the block is in byte t / 4 (left half) or 8 + t / 4 (right half), at
@@ -289,6 +334,45 @@ class quad_rank {
     };
     static inline const offset_table HALF{};
 
+    /// The masks of the symbols that the AVX2 rank counts in a half (BYTES / 2 bytes): the bytes [BYTES / 2 - n / 4,
+    /// BYTES - n / 4) of window[n % 4] select the first n symbols of a half (bits 2t of their bytes): BYTES / 2 bytes
+    /// 0x55, the byte of n % 4 symbols, zeros. flip[0] selects the symbols of the left half (not the counts), flip[1]
+    /// nothing: the mask xor flip[right] selects the symbols from the position to the counts in the left half.
+    struct mask_table {
+        alignas(64) uint8_t window[4][BYTES];
+        alignas(64) uint8_t flip[2][BYTES / 2];
+        mask_table() {
+            for (size_t q = 0; q < 4; ++q) {
+                for (size_t byte = 0; byte < BYTES; ++byte) {
+                    window[q][byte] = byte < BYTES / 2 ? 0x55 : byte == BYTES / 2 ? (uint8_t)(0x55 & ((1u << (2 * q)) - 1)) : 0;
+                }
+            }
+            for (size_t byte = 0; byte < BYTES / 2; ++byte) {
+                flip[0][byte] = byte < COUNTS_BYTE ? 0x55 : 0;
+                flip[1][byte] = 0;
+            }
+        }
+    };
+    static inline const mask_table MASKS{};
+
+    /// For blocks of 64 bytes, whose half is one vector of 32 bytes: the mask of the symbols counted for each
+    /// position of a block, as MASKS gives it (7 KiB), so that it is one load.
+    struct position_mask_table {
+        alignas(64) uint8_t masks[BLOCK_SYMBOLS][BYTES / 2];
+        position_mask_table() {
+            // Built on its own (the order of the initialization of the tables is not defined).
+            for (size_t r = 0; r < BLOCK_SYMBOLS; ++r) {
+                const bool right = r >= LEFT_SYMBOLS;
+                const size_t n = right ? r - LEFT_SYMBOLS : r;
+                for (size_t byte = 0; byte < BYTES / 2; ++byte) {
+                    const uint8_t first = byte < n / 4 ? 0x55 : byte == n / 4 ? (uint8_t)(0x55 & ((1u << (2 * (n % 4))) - 1)) : 0;
+                    masks[r][byte] = right ? first : (uint8_t)(first ^ (byte < COUNTS_BYTE ? 0x55 : 0));
+                }
+            }
+        }
+    };
+    static inline const position_mask_table POSITION_MASKS{};
+
     size_t size_ = 0;
     aligned_array<block_t> blocks_;
     std::vector<super_block> supers_;
@@ -307,16 +391,77 @@ class quad_rank {
         return x & (x >> 1) & 0x55;
     }
 
+    /// Where the vector and word-wise ranks read the bytes [0, 64) and [64, 128) of the half of r in a 256-byte
+    /// block (two lines of 64 bytes; smaller blocks have a half of at most one line, read in place). The line
+    /// next to the middle (the second of the left half, which holds the counts, and the first of the right one)
+    /// is always needed. The outer line is needed only if r lies in it; otherwise its bytes, all outside the
+    /// range the rank counts, are read from the inner line instead, which is in the cache, so that the rank reads
+    /// only the lines prefetch() fetched. Without a branch: the position is unpredictable. Where a cache line has
+    /// 128 bytes (FMSI2_CACHE_LINE; Apple Silicon), the half is one line, which prefetch() fetches, and is read as
+    /// it is: the choice would cost instructions and save no line.
+    static FMSI2_INLINE void half_lines(const block_t &block, size_t r, bool right, const uint8_t *&low,
+                                        const uint8_t *&high) {
+        const uint8_t *half = block.bytes + (right ? BYTES / 2 : 0);
+        low = half;
+        high = half; // not read: a smaller half has at most 64 bytes
+        if constexpr (BYTES == 256 && FMSI2_CACHE_LINE >= 128) {
+            high = half + 64;
+        } else if constexpr (BYTES == 256) {
+            const size_t line = byte_of(r) / 64;
+            low = half + 64 * (size_t)(!right & (line == 1));
+            high = half + 64 - 64 * (size_t)(right & (line == 2));
+        }
+    }
+
     /// Number of occurrences of c among the first r symbols of the block, relative to its middle
     /// (negative in the left half). Branch-free on purpose: the position in the block is unpredictable.
     static FMSI2_INLINE int64_t count_from_middle(const block_t &block, size_t r, uint8_t c) {
         const bool right = r >= LEFT_SYMBOLS;
-#ifdef FMSI2_WORDS
+#if defined(FMSI2_AVX2)
+        // The half is read by the lines of half_lines(), 32 bytes at a time: the symbols equal to c are the set bits
+        // 2t of x & (x >> 1), for x the bytes xor the pattern of c; those counted are selected by a mask of whole
+        // symbols from MASKS (the n symbols of the half before the position, flipped within the symbols in the
+        // left half), counted per byte (a table of the nibbles) and summed up by SAD. The half and the mask follow
+        // from the position by arithmetic, without a branch: the position is unpredictable. The shifts by 16-bit
+        // lanes move bits across bytes only into bits that are masked off.
+        const size_t h = (size_t)right;
+        const __m256i pattern = _mm256_set1_epi8((char)(0x55 * (c ^ 3))), nibble = _mm256_set1_epi8(0x0F);
+        const __m256i ones = _mm256_setr_epi8(0, 1, 0, 1, 1, 2, 1, 2, 0, 1, 0, 1, 1, 2, 1, 2,
+                                              0, 1, 0, 1, 1, 2, 1, 2, 0, 1, 0, 1, 1, 2, 1, 2);
+        auto count = [&](const uint8_t *bytes, const __m256i mask) FMSI2_INLINE_LAMBDA {
+            const __m256i x = _mm256_xor_si256(_mm256_load_si256(reinterpret_cast<const __m256i *>(bytes)), pattern);
+            const __m256i equal = _mm256_and_si256(_mm256_and_si256(x, _mm256_srli_epi16(x, 1)), mask);
+            return _mm256_add_epi8(_mm256_shuffle_epi8(ones, _mm256_and_si256(equal, nibble)),
+                                   _mm256_shuffle_epi8(ones, _mm256_and_si256(_mm256_srli_epi16(equal, 4), nibble)));
+        };
+        __m256i sums;
+        if constexpr (BYTES == 64) {
+            sums = count(block.bytes + 32 * h, _mm256_load_si256(reinterpret_cast<const __m256i *>(POSITION_MASKS.masks[r])));
+        } else {
+            const size_t n = r - h * LEFT_SYMBOLS;
+            const uint8_t *low, *high;
+            half_lines(block, r, right, low, high);
+            const uint8_t *window = MASKS.window[n % 4] + BYTES / 2 - n / 4, *flip = MASKS.flip[h];
+            sums = _mm256_setzero_si256();
+            for (size_t v = 0; v < BYTES / 64; ++v) {
+                const __m256i mask = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(window + 32 * v)),
+                                                      _mm256_load_si256(reinterpret_cast<const __m256i *>(flip + 32 * v)));
+                sums = _mm256_add_epi8(sums, count(v < 2 ? low + 32 * v : high + 32 * (v - 2), mask));
+            }
+        }
+        const __m256i totals = _mm256_sad_epu8(sums, _mm256_setzero_si256());
+        const __m128i total = _mm_add_epi64(_mm256_castsi256_si128(totals), _mm256_extracti128_si256(totals, 1));
+        const int64_t sum = _mm_cvtsi128_si64(total) + _mm_extract_epi64(total, 1);
+        // Negated in the left half: sign is 0 or -1.
+        const int64_t sign = (int64_t)h - 1;
+        return (sum ^ sign) - sign;
+#elif defined(FMSI2_WORDS)
         // The half as BYTES / 16 words of 32 symbols: the occurrences of c are counted in each word under a mask
         // of the symbols between the position and the middle. In the left half these are the symbols from r to
         // the counts (the last word of the half, which is left out); in the right half those before r. No branch
         // depends on the position.
-        const uint8_t *half = block.bytes + (right ? BYTES / 2 : 0);
+        const uint8_t *low, *high;
+        half_lines(block, r, right, low, high);
         const uint64_t pairs = 0x5555555555555555ULL, pattern = pairs * (uint64_t)(c ^ 3);
         // Number of bits of the half before the position.
         const int64_t bit = (int64_t)(2 * (right ? r - LEFT_SYMBOLS : r));
@@ -324,7 +469,7 @@ class quad_rank {
         int64_t sum = 0;
         for (size_t w = 0; w < BYTES / 16; ++w) {
             uint64_t word;
-            memcpy(&word, half + 8 * w, 8);
+            memcpy(&word, w < 8 ? low + 8 * w : high + 8 * (w - 8), 8);
             const uint64_t x = word ^ pattern;
             const uint64_t before = low_bits_branchless(bit - (int64_t)(64 * w));
             // The counts are in the last word of the left half.
@@ -333,25 +478,28 @@ class quad_rank {
         }
         return right ? sum : -sum;
 #else
-        // The half is scanned as BYTES / 2 bytes starting at [base]; in the left half, these include the
-        // counts, which are never selected. The selected bytes are [first, first + selected) of them: from
-        // the byte with symbol r to the middle (left), or from the middle to the byte with symbol r (right).
-        const uint8_t *base = block.bytes + (right ? BYTES / 2 : 0);
+        // The half is scanned as BYTES / 2 bytes; in the left half, these include the counts, which are never
+        // selected. The selected bytes are [first, first + selected) of them: from the byte with symbol r to the
+        // middle (left), or from the middle to the byte with symbol r (right). The vector ranks read the half by
+        // the lines of half_lines(), the portable one only the selected bytes.
         const size_t first = right ? 0 : r / 4;
         const size_t selected = right ? (r - LEFT_SYMBOLS) / 4 : COUNTS_BYTE - r / 4;
         int64_t sum;
-#ifdef FMSI2_NEON
+#if defined(FMSI2_NEON)
+        const uint8_t *low, *high;
+        half_lines(block, r, right, low, high);
         const uint8x16_t pattern = vdupq_n_u8(0x55 * (c ^ 3)), pairs = vdupq_n_u8(0x55);
         const uint8x16_t first_byte = vdupq_n_u8(first), selected_bytes = vdupq_n_u8(selected);
         uint8x16_t sums = vdupq_n_u8(0);
         for (size_t v = 0; v < BYTES / 32; ++v) {
-            uint8x16_t x = veorq_u8(vld1q_u8(base + 16 * v), pattern);
+            uint8x16_t x = veorq_u8(vld1q_u8(v < 4 ? low + 16 * v : high + 16 * (v - 4)), pattern);
             uint8x16_t ones = vcntq_u8(vandq_u8(vandq_u8(x, vshrq_n_u8(x, 1)), pairs));
             uint8x16_t in_range = vcltq_u8(vsubq_u8(vld1q_u8(HALF.offsets + 16 * v), first_byte), selected_bytes);
             sums = vaddq_u8(sums, vandq_u8(ones, in_range));
         }
         sum = vaddlvq_u8(sums);
 #else
+        const uint8_t *base = block.bytes + (right ? BYTES / 2 : 0);
         sum = 0;
         for (size_t byte = first; byte < first + selected; ++byte) sum += __builtin_popcount(matches(base[byte], c));
 #endif
@@ -376,6 +524,25 @@ class quad_rank {
         blocks_[i / BLOCK_SYMBOLS].bytes[byte_of(r)] |= c << (2 * (r % 4));
     }
 
+    /// Add the numbers of occurrences of the four symbols in the bytes [0, count) to totals (count a multiple
+    /// of 8): those of 1, 2 and 3 by a popcount per word, those of 0 as the rest.
+    static void count_symbols(const uint8_t *bytes, size_t count, uint64_t totals[4]) {
+        const uint64_t low = 0x5555555555555555ULL;
+        uint64_t ones = 0, twos = 0, threes = 0;
+        for (size_t w = 0; w < count; w += 8) {
+            uint64_t word;
+            memcpy(&word, bytes + w, 8);
+            const uint64_t first = word & low, second = (word >> 1) & low;
+            ones += __builtin_popcountll(first & ~second);
+            twos += __builtin_popcountll(second & ~first);
+            threes += __builtin_popcountll(first & second);
+        }
+        totals[0] += 4 * count - ones - twos - threes;
+        totals[1] += ones;
+        totals[2] += twos;
+        totals[3] += threes;
+    }
+
     /// Compute the rank counts; to be called once after all symbols are set.
     void finalize(unsigned threads = 1) {
         // The counts of a block are relative to its superblock, so the superblocks are counted independently
@@ -384,20 +551,19 @@ class quad_rank {
         supers_.assign(blocks_.size() / SUPER_BLOCKS + 1, super_block{{0, 0, 0, 0}});
         std::vector<super_block> sums(count, super_block{{0, 0, 0, 0}});
         size_t chunk = std::max<size_t>(1, parallel_chunk_items / (SUPER_BLOCKS * BLOCK_SYMBOLS));
+        static_assert(COUNTS_BYTE % 8 == 0 && BYTES % 16 == 0, "halves must be whole words");
         parallel_chunks(count, threads, chunk, [&](size_t begin, size_t end, unsigned) {
             for (size_t s = begin; s < end; ++s) {
                 uint64_t totals[4] = {0, 0, 0, 0};
                 size_t last = std::min(blocks_.size(), (s + 1) * SUPER_BLOCKS);
                 for (size_t b = s * SUPER_BLOCKS; b < last; ++b) {
-                    for (size_t r = 0; r < BLOCK_SYMBOLS; ++r) {
-                        if (r == LEFT_SYMBOLS) {
-                            for (int c = 0; c < 4; ++c) {
-                                uint16_t relative = (uint16_t)totals[c];
-                                memcpy(blocks_[b].bytes + COUNTS_BYTE + 2 * c, &relative, 2);
-                            }
-                        }
-                        totals[(blocks_[b].bytes[byte_of(r)] >> (2 * (r % 4))) & 3]++;
+                    // The symbols of the left half, the counts after them, the symbols of the right half.
+                    count_symbols(blocks_[b].bytes, COUNTS_BYTE, totals);
+                    for (int c = 0; c < 4; ++c) {
+                        uint16_t relative = (uint16_t)totals[c];
+                        memcpy(blocks_[b].bytes + COUNTS_BYTE + 2 * c, &relative, 2);
                     }
+                    count_symbols(blocks_[b].bytes + BYTES / 2, BYTES / 2, totals);
                 }
                 for (int c = 0; c < 4; ++c) sums[s].counts[c] = totals[c];
             }
